@@ -670,6 +670,23 @@ def get_idle_telemetry(
     }
 
 
+def validate_sleep_targets(targets: Any) -> Tuple[bool, List[str], str]:
+    """Validate explicit container targets against the sleepable allowlist (excluding protected services)."""
+    if not isinstance(targets, list):
+        return False, [], "targets must be a list of service names"
+    allowed = set(SLEEPABLE_SERVICES) - PROTECTED_SLEEP_CONTAINERS
+    cleaned: List[str] = []
+    for item in targets:
+        svc = str(item).strip()
+        if not svc:
+            continue
+        if svc not in allowed:
+            return False, [], f"Unauthorized or protected sleep target '{svc}'"
+        if svc not in cleaned:
+            cleaned.append(svc)
+    return True, cleaned, ""
+
+
 def apply_container_sleep(db, docker_client, mode: Optional[str] = None, targets: Optional[List[str]] = None) -> Tuple[bool, str, List[str]]:
     if not docker_client:
         return False, "Docker daemon unavailable", []
@@ -677,9 +694,10 @@ def apply_container_sleep(db, docker_client, mode: Optional[str] = None, targets
     use_mode = (mode or cfg["sleep_mode"]).lower()
     if use_mode not in ("stop", "pause"):
         use_mode = "stop"
+    allowed = set(SLEEPABLE_SERVICES) - PROTECTED_SLEEP_CONTAINERS
     use_targets = [
-        t for t in (targets if targets is not None else cfg["sleep_targets"])
-        if t not in PROTECTED_SLEEP_CONTAINERS
+        str(t).strip() for t in (targets if targets is not None else cfg["sleep_targets"])
+        if str(t).strip() in allowed
     ]
     affected = []
     for name in use_targets:
@@ -694,7 +712,11 @@ def wake_sleeping_containers(db, docker_client, targets: Optional[List[str]] = N
     if not docker_client:
         return False, "Docker daemon unavailable", []
     cfg = get_sleep_settings(db)
-    raw_targets = list(targets if targets is not None else cfg["sleep_targets"])
+    allowed = set(SLEEPABLE_SERVICES) - PROTECTED_SLEEP_CONTAINERS
+    raw_targets = [
+        str(t).strip() for t in (targets if targets is not None else cfg["sleep_targets"])
+        if str(t).strip() in allowed
+    ]
     # Bring up infrastructure dependencies first (mariadb/redis before nextcloud)
     order = ["mariadb", "redis", "samba", "navidrome", "maloja", "nextcloud"]
     ordered = [x for x in order if x in raw_targets] + [x for x in raw_targets if x not in order]
@@ -743,6 +765,8 @@ def wake_service_and_wait(
     `db` may be an open sqlite3.Connection or a callable db_factory returning one (thread-safe).
     """
     touch_container_request(service)
+    if service not in SLEEPABLE_SERVICES or service in PROTECTED_SLEEP_CONTAINERS:
+        return False, f"Unauthorized wake-proxy service '{service}'", []
     if not docker_client:
         return False, "Docker daemon unavailable", []
 

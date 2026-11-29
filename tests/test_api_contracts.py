@@ -1755,6 +1755,29 @@ def test_dashboard_secret_never_empty_on_blank_env(monkeypatch):
     assert app_module.resolve_dashboard_secret() == "configured-secret-value"
 
 
+def test_sleep_and_wake_container_idor_blocked(test_env):
+    """Verify /api/sleep/now and /api/sleep/wake reject arbitrary or protected containers."""
+    client, _ = test_env
+    login_res = client.post("/login", data={"username": "admin", "password": "newsecret123"})
+    if login_res.status_code != 303:
+        login_res = client.post("/login", data={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 303
+
+    for bad_target in ("arbitrary-host-container", "pihole", "admin-dashboard", "nginx-proxy"):
+        r_sleep = client.post("/api/sleep/now", json={"targets": [bad_target]})
+        assert r_sleep.status_code == 400
+        assert "Unauthorized" in r_sleep.json()["error"]
+
+        r_wake_svc = client.post("/api/sleep/wake", json={"service": bad_target})
+        assert r_wake_svc.status_code == 400
+        assert "Unauthorized" in r_wake_svc.json()["error"]
+
+        r_wake_tgt = client.post("/api/sleep/wake", json={"targets": [bad_target]})
+        assert r_wake_tgt.status_code == 400
+        assert "Unauthorized" in r_wake_tgt.json()["error"]
+
+
+
 
 
 

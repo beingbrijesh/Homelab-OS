@@ -3970,13 +3970,19 @@ async def api_sleep_now(request: Request, admin: str = Depends(login_required)):
         data = await request.json() or {}
     except Exception:
         data = {}
+    targets = data.get("targets")
+    if targets is not None:
+        valid, cleaned_targets, err = ops_resources.validate_sleep_targets(targets)
+        if not valid:
+            return JSONResponse({"error": err}, status_code=400)
+        targets = cleaned_targets
     db = get_db()
     try:
         ok, msg, affected = ops_resources.apply_container_sleep(
             db,
             docker_client,
             mode=data.get("mode"),
-            targets=data.get("targets"),
+            targets=targets,
         )
     finally:
         db.close()
@@ -3992,11 +3998,21 @@ async def api_sleep_wake(request: Request, admin: str = Depends(login_required))
         data = await request.json() or {}
     except Exception:
         data = {}
+    service = str(data.get("service") or "").strip()
+    targets = data.get("targets")
+    if service:
+        valid, _, err = ops_resources.validate_sleep_targets([service])
+        if not valid:
+            return JSONResponse({"error": err}, status_code=400)
+    elif targets is not None:
+        valid, cleaned_targets, err = ops_resources.validate_sleep_targets(targets)
+        if not valid:
+            return JSONResponse({"error": err}, status_code=400)
+        targets = cleaned_targets
     touch_activity()
     ops_resources.touch_server_request()
     db = get_db()
     try:
-        service = str(data.get("service") or "").strip()
         if service:
             deps = ops_resources.SERVICE_DEPENDENCIES.get(service, [])
             ok, msg, woken = ops_resources.wake_sleeping_containers(
@@ -4008,7 +4024,7 @@ async def api_sleep_wake(request: Request, admin: str = Depends(login_required))
             ok, msg, woken = ops_resources.wake_sleeping_containers(
                 db,
                 docker_client,
-                targets=data.get("targets"),
+                targets=targets,
             )
     finally:
         db.close()
