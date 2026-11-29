@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.1] - 2026-11-29
+
+### 🛡️ Comprehensive Security Hardening & Vulnerability Remediation
+
+#### Security Fixes
+* **Container IDOR & Scope Enforcement:**
+  - Whitelisted all container control and log inspection endpoints (`POST /api/container/{name}/{action}`, `GET /api/container/{name}/logs`) strictly to `MANAGED` services.
+  - Clamped log streaming to a maximum ceiling of 2,000 lines to prevent memory exhaustion DoS.
+* **Anti-Spoofing & Zero Trust Protection:**
+  - Hardened `get_client_ip` to only trust proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`) when arriving from verified local reverse proxies.
+  - Blocked spoofed Cloudflare headers on direct public connections in `CloudflareZeroTrustMiddleware`.
+* **Container & Infrastructure Confinement:**
+  - Removed `security_opt: - apparmor:unconfined` from `docker-compose.yml`, restoring default container AppArmor profiles.
+* **Elimination of Insecure Default Credentials:**
+  - Removed `admin123` fallback; automated setup now generates a cryptographically random initial admin password if none is provided in `.env`.
+* **Server-Side Session Token Versioning:**
+  - Implemented database-backed `token_version` tracking in `admins` table.
+  - Logging out or updating password increments the server-side version, immediately invalidating all previous cookies.
+* **HTTP Security Headers Middleware:**
+  - Added middleware setting `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy: frame-ancestors 'self'`.
+* **Server-Side Request Forgery (SSRF) Defense:**
+  - Blocked loopback, RFC-1918 private IP, and link-local cloud metadata addresses in audio download endpoints.
+* **Shell & AppleScript Injection Hardening:**
+  - Sanitized parameters in `scripts/client_smb_watchdog.sh` before passing to AppleScript.
+* **Dependency Upgrades:**
+  - Bumped `python-multipart` to `>=0.0.20` to remediate CVE-2024-53981.
+
+---
+
 ## [2.0.0] - 2026-11-25
 
 ### 🚀 Major Architectural Overhaul & Modernization

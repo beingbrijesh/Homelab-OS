@@ -66,5 +66,20 @@ Homelab OS incorporates several layers of defense:
    - Real passwords and cryptographic keys are strictly confined to the host `.env` file, which is ignored in version control (`.gitignore`).
    - Only `.env.example` with sanitized placeholders is tracked in the repository.
 
-5. **Container Privilege Isolation:**
+5. **Container Privilege Isolation & IDOR Hardening:**
    - Media storage mounts for Navidrome and Maloja are mounted **read-only** (`:ro`) to prevent accidental or malicious destruction of audio files.
+   - Container controls (`start`, `stop`, `restart`) and log retrieval are strictly scoped to the `MANAGED` service whitelist, preventing unauthorized manipulation of host containers.
+   - Container log streaming is clamped to a maximum ceiling of 2,000 lines to protect low-spec hosts from memory exhaustion.
+
+6. **Server-Side Session Token Versioning:**
+   - Control plane sessions use database-backed `token_version` tracking.
+   - Logging out or changing passwords increments the server-side version, instantly invalidating all previously issued session cookies across all devices.
+
+7. **Anti-Clickjacking & HTTP Security Headers:**
+   - Every HTTP response is hardened with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and `Content-Security-Policy: frame-ancestors 'self'`.
+
+8. **Anti-Spoofing & Reverse Proxy Validation:**
+   - `CF-Connecting-IP` and `X-Forwarded-For` proxy headers are only trusted when requests originate from verified local or private reverse proxies. Direct public connections cannot spoof client IPs or bypass Zero Trust rules.
+
+9. **Server-Side Request Forgery (SSRF) Defense:**
+   - Audio download URLs are resolved and validated against loopback, private RFC-1918, link-local cloud metadata (`169.254.169.254`), and reserved subnets before queueing.
