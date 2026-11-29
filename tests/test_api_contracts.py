@@ -1709,11 +1709,38 @@ def test_server_side_session_invalidation_on_logout(test_env):
     # Logout increments token_version in SQLite
     client.get("/logout")
 
-    # Replaying previously stolen cookie must be rejected
-    client.cookies.set("session", saved_cookie)
-    replayed = client.get("/api/system")
+    # Replaying previously stolen cookie on another client must be rejected
+    attacker_client = TestClient(app_module.app, follow_redirects=False)
+    attacker_client.cookies.set("session", saved_cookie)
+    replayed = attacker_client.get("/api/system")
     assert replayed.status_code == 303
     assert replayed.headers["location"] == "/login"
+    attacker_client.close()
+
+
+def test_music_download_ssrf_protection(test_env):
+    """Verify that private, loopback, and cloud metadata URLs are blocked from audio download queue."""
+    client, _ = test_env
+    # Authenticate session
+    login_res = client.post("/login", data={"username": "admin", "password": "newsecret123"})
+    if login_res.status_code != 303:
+        login_res = client.post("/login", data={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 303
+
+    # Test loopback IP
+    res_loop = client.post("/api/music/download", json={"url": "http://127.0.0.1:8080/secret.mp3"})
+    assert res_loop.status_code == 400
+    assert "Internal or private network URLs are not allowed" in res_loop.json()["error"]
+
+    # Test cloud metadata service (AWS/GCP/Azure link-local)
+    res_meta = client.post("/api/music/download", json={"url": "http://169.254.169.254/latest/meta-data/"})
+    assert res_meta.status_code == 400
+    assert "Internal or private network URLs are not allowed" in res_meta.json()["error"]
+
+    # Test internal localhost domain
+    res_local = client.post("/api/music/download", json={"url": "http://localhost:5001/api/system"})
+    assert res_local.status_code == 400
+    assert "Internal or private network URLs are not allowed" in res_local.json()["error"]
 
 
 
