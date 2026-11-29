@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.2] - 2026-11-29
+
+### 🔒 Second-Pass Security Hardening & Zero-Overhead Optimization
+
+#### Security Fixes
+* **Empty Signing Secret Forgery Prevention:** Added `resolve_dashboard_secret()` so blank `DASHBOARD_SECRET` env values safely generate a 256-bit CSPRNG fallback rather than initializing HMAC signing with `""`.
+* **Eco-Sleep/Wake Container IDOR Remediation:** Restricted `POST /api/sleep/now`, `POST /api/sleep/wake`, `apply_container_sleep()`, `wake_sleeping_containers()`, and `wake_service_and_wait()` strictly to sleepable `MANAGED` services excluding protected containers.
+* **Dependency CVE Remediation & Bloat Removal:** Upgraded `fastapi>=0.135.0`, `starlette>=1.0.1` (CVE-2024-47874, CVE-2025-54121, CVE-2026-48710), `werkzeug>=3.1.9` (CVE-2024-34069, CVE-2024-49766, CVE-2024-49767, `safe_join` CVEs), `uvicorn>=0.32.0`, `pydantic>=2.9.0`, `yt-dlp>=2026.7.4` (CVE-2026-55404, CVE-2026-26331), and explicitly declared `httpx>=0.27.0` while dropping unused `jinja2`/`typer`/`rich`/`fastapi-cli` runtime dependencies.
+* **Container & Secret Configuration Hardening:** Removed hardcoded `:-changeme` Samba password fallback and enabled `no-new-privileges:true` across `admin-dashboard`, `redis`, `navidrome`, and `maloja` in `docker-compose.yml`.
+* **SSRF & Subprocess Argument Hardening:** Blocked integer/hex/octal IPs, IPv4-mapped IPv6, unspecified (`0.0.0.0`, `::`), Tailscale CGNAT (`100.64.0.0/10`), and internal service hostnames, added worker-time re-check against DNS rebinding, and passed `--no-exec --` to `yt-dlp`.
+* **Auth, Headers & Proxy Spoofing:** Validated `token_version` in `/api/auth/me` and `/`, used constant-time SHA-256 comparison, reordered `security_headers_middleware` outside Zero Trust blocks, parsed `X-Forwarded-For` right-to-left, sanitized `resolve_navidrome_url()` schemes/hosts, enforced IP bans on `/register` and `/svc/{service}`, and added schema/flood caps on `/register`.
+* **Secret Isolation, M3U & `.env` Hardening:** Switched Redis compaction to `REDISCLI_AUTH` env isolation, contained M3U exports to `MUSIC_DIR` with CRLF stripping, tightened backup file modes (`0700`/`0600`), and enforced atomic `0600` + newline-sanitized `.env` creation.
+
+#### Performance & Zero Post-Install Overhead
+* Eliminated per-request SQLite token lookup overhead via thread-safe in-memory `_token_version_cache` invalidated on login/logout/password change/init.
+* Skipped redundant per-connection `PRAGMA journal_mode=WAL` executions once initialized per DB path.
+* Reused container network counters from `_refresh_container_stats()` in background `_collect_net()`, halving Docker `c.stats` IPC calls.
+* Added hourly pruning for expired `ip_bans` / stale `login_attempts` (>30d) and `--no-cache-dir` in `scripts/get-homelab.sh`.
+
+---
+
 ## [2.0.1] - 2026-11-29
 
 ### 🛡️ Comprehensive Security Hardening & Vulnerability Remediation

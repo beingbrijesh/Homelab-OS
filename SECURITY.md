@@ -76,10 +76,16 @@ Homelab OS incorporates several layers of defense:
    - Logging out or changing passwords increments the server-side version, instantly invalidating all previously issued session cookies across all devices.
 
 7. **Anti-Clickjacking & HTTP Security Headers:**
-   - Every HTTP response is hardened with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and `Content-Security-Policy: frame-ancestors 'self'`.
+   - Every HTTP response—including early middleware rejections—is hardened with `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and `Content-Security-Policy: frame-ancestors 'self'`.
 
 8. **Anti-Spoofing & Reverse Proxy Validation:**
-   - `CF-Connecting-IP` and `X-Forwarded-For` proxy headers are only trusted when requests originate from verified local or private reverse proxies. Direct public connections cannot spoof client IPs or bypass Zero Trust rules.
+   - `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host`/`Proto` headers are only trusted when requests originate from verified local or private reverse proxies, parsing multi-hop `X-Forwarded-For` chains right-to-left to defeat client-supplied prefix spoofing.
+   - Banned IP enforcement covers `/login`, public `/register` (with schema validation and pending-queue caps), and `/svc/{service}` HTTP wake-proxy endpoints.
 
-9. **Server-Side Request Forgery (SSRF) Defense:**
-   - Audio download URLs are resolved and validated against loopback, private RFC-1918, link-local cloud metadata (`169.254.169.254`), and reserved subnets before queueing.
+9. **Server-Side Request Forgery (SSRF) & Subprocess Hardening:**
+   - Audio download URLs are validated at enqueue and worker execution time against loopback, RFC-1918, Tailscale CGNAT (`100.64.0.0/10`), link-local metadata (`169.254.169.254`), IPv4-mapped IPv6, numeric/hex/octal IPs, internal service hostnames, and `.local`/`.internal` suffixes, and executed safely via `yt-dlp --no-exec --`.
+
+10. **Secrets Isolation, Backups & Container Confinement:**
+    - `resolve_dashboard_secret()` guarantees non-empty CSPRNG signing keys even when environment variables are left blank; Samba enforces configured credentials without weak default fallbacks.
+    - `.env` and snapshot archives (`0600` files inside `0700` directories) are created atomically with strict file modes, newline injection sanitization, and `REDISCLI_AUTH` environment isolation instead of CLI password arguments.
+    - `admin-dashboard`, `redis`, `navidrome`, and `maloja` enforce `no-new-privileges:true` in `docker-compose.yml`.
