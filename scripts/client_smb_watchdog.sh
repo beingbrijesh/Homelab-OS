@@ -10,10 +10,20 @@ MOUNT_POINT="${3:-${HOMELAB_MOUNT_POINT:-/Volumes/Storage}}" # Local mount desti
 SMB_USER="${4:-${HOMELAB_SMB_USER:-homelab}}"               # Samba username
 CHECK_INTERVAL="${5:-${HOMELAB_CHECK_INTERVAL:-10}}"        # Check every 10 seconds
 
+# Sanitize inputs to prevent command / AppleScript injection
+SERVER_IP="$(printf '%s' "$SERVER_IP" | tr -d '";`\\$' | tr -d '\n\r')"
+SHARE_NAME="$(printf '%s' "$SHARE_NAME" | tr -d '";`\\$' | tr -d '\n\r')"
+SMB_USER="$(printf '%s' "$SMB_USER" | tr -d '";`\\$' | tr -d '\n\r')"
+
 if [ -z "$SERVER_IP" ]; then
     echo "ERROR: Server IP is required." >&2
     echo "Usage: $0 <SERVER_IP> [SHARE_NAME] [MOUNT_POINT] [SMB_USER] [CHECK_INTERVAL]" >&2
     echo "   or: HOMELAB_SERVER_IP=100.x.x.x $0" >&2
+    exit 1
+fi
+
+if [[ "$SERVER_IP" =~ [^a-zA-Z0-9.:_-] ]]; then
+    echo "ERROR: Invalid characters in SERVER_IP" >&2
     exit 1
 fi
 
