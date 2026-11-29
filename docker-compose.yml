@@ -75,8 +75,6 @@ services:
       context: ./admin-dashboard
       dockerfile: Dockerfile
     container_name: admin-dashboard
-    security_opt:
-      - apparmor:unconfined
     restart: unless-stopped
     ports:
       - "${DASHBOARD_PORT:-5001}:5001"
