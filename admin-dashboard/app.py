@@ -144,7 +144,8 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
-            created_at TEXT DEFAULT (datetime('now'))
+            created_at TEXT DEFAULT (datetime('now')),
+            token_version INTEGER DEFAULT 1
         );
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -327,6 +328,11 @@ def init_db():
             db.execute(f"ALTER TABLE activity_log ADD COLUMN {col_name} {col_def}")
     db.execute("CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log(timestamp)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_activity_cat ON activity_log(category)")
+
+    # Safe migration check for admins table
+    admin_cols = [col[1] for col in db.execute("PRAGMA table_info(admins)").fetchall()]
+    if "token_version" not in admin_cols:
+        db.execute("ALTER TABLE admins ADD COLUMN token_version INTEGER DEFAULT 1")
 
     # Seed initial admin with secure scrypt hash if empty
     if not db.execute("SELECT id FROM admins LIMIT 1").fetchone():
@@ -662,10 +668,21 @@ def login_required(request: Request):
             status_code=status.HTTP_303_SEE_OTHER,
             headers={"Location": "/login"}
         )
+    u = request.session.get("admin_username", "admin")
+    sess_ver = request.session.get("token_version", 1)
+    db = get_db()
+    row = db.execute("SELECT token_version FROM admins WHERE username=?", (u,)).fetchone()
+    db.close()
+    if not row or (row["token_version"] or 1) != sess_ver:
+        request.session.clear()
+        raise HTTPException(
+            status_code=status.HTTP_303_SEE_OTHER,
+            headers={"Location": "/login"}
+        )
     if request.headers.get("x-background-poll") != "1":
         touch_activity()
         ops_resources.touch_server_request()
-    return request.session.get("admin_username", "admin")
+    return u
 
 def is_ip_banned(ip: str) -> bool:
     db = get_db()
@@ -1503,10 +1520,12 @@ async def login_submit(request: Request):
                 db.execute("UPDATE admins SET password_hash=? WHERE id=?", (upgraded_hash, admin["id"]))
             db.execute("INSERT INTO login_attempts (ip, username, success, user_agent) VALUES (?,?,1,?)", (ip, u, ua))
             db.commit()
+            token_ver = admin["token_version"] if "token_version" in admin.keys() and admin["token_version"] else 1
             db.close()
 
             request.session["admin_logged_in"] = True
             request.session["admin_username"] = u
+            request.session["token_version"] = token_ver
             log_action(u, "Admin login", "auth", detail=f"IP {ip}", ip=ip)
             if wants_json:
                 return JSONResponse({"ok": True, "username": u})
@@ -1537,6 +1556,14 @@ async def login_submit(request: Request):
 @app.get("/logout")
 async def logout(request: Request):
     u = request.session.get("admin_username", "unknown")
+    if u and u != "unknown":
+        try:
+            db = get_db()
+            db.execute("UPDATE admins SET token_version=COALESCE(token_version, 1)+1 WHERE username=?", (u,))
+            db.commit()
+            db.close()
+        except Exception:
+            pass
     log_action(u, "Admin logout", "auth")
     request.session.clear()
     return RedirectResponse(url="/login", status_code=303)
@@ -3297,9 +3324,12 @@ async def api_change_password(request: Request, admin: str = Depends(login_requi
         db.close()
         return JSONResponse({"error": "Current password incorrect"}, status_code=403)
     
-    db.execute("UPDATE admins SET password_hash=? WHERE username=?", (hash_password(nw), admin))
+    db.execute("UPDATE admins SET password_hash=?, token_version=COALESCE(token_version, 1)+1 WHERE username=?", (hash_password(nw), admin))
     db.commit()
+    upd_admin = db.execute("SELECT token_version FROM admins WHERE username=?", (admin,)).fetchone()
     db.close()
+    if upd_admin:
+        request.session["token_version"] = upd_admin["token_version"]
     log_action(admin, "Password changed", "auth", ip=get_client_ip(request))
     return {"ok": True}
 

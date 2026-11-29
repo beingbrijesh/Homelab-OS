@@ -1692,6 +1692,30 @@ def test_security_headers(test_env):
     assert "frame-ancestors 'self'" in res.headers.get("content-security-policy", "")
 
 
+def test_server_side_session_invalidation_on_logout(test_env):
+    """Verify that logging out invalidates previous session cookies server-side via token_version."""
+    client, _ = test_env
+    # Login to obtain active session cookie
+    login_res = client.post("/login", data={"username": "admin", "password": "newsecret123"})
+    if login_res.status_code != 303:
+        client.post("/login", data={"username": "admin", "password": "admin123"})
+
+    saved_cookie = client.cookies.get("session")
+    assert saved_cookie is not None
+
+    # Verify active session works
+    assert client.get("/api/system").status_code == 200
+
+    # Logout increments token_version in SQLite
+    client.get("/logout")
+
+    # Replaying previously stolen cookie must be rejected
+    client.cookies.set("session", saved_cookie)
+    replayed = client.get("/api/system")
+    assert replayed.status_code == 303
+    assert replayed.headers["location"] == "/login"
+
+
 
 
 
