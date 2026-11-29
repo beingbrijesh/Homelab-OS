@@ -1743,6 +1743,19 @@ def test_music_download_ssrf_protection(test_env):
     assert "Internal or private network URLs are not allowed" in res_local.json()["error"]
 
 
+def test_dashboard_secret_never_empty_on_blank_env(monkeypatch):
+    """Verify blank or whitespace DASHBOARD_SECRET falls back to a strong CSPRNG key instead of empty HMAC secret."""
+    monkeypatch.setenv("DASHBOARD_SECRET", "")
+    sec1 = app_module.resolve_dashboard_secret()
+    assert len(sec1) >= 64
+    monkeypatch.setenv("DASHBOARD_SECRET", "   ")
+    sec2 = app_module.resolve_dashboard_secret()
+    assert len(sec2) >= 64 and sec2 != sec1
+    monkeypatch.setenv("DASHBOARD_SECRET", "configured-secret-value")
+    assert app_module.resolve_dashboard_secret() == "configured-secret-value"
+
+
+
 
 
 

@@ -61,7 +61,19 @@ PLAYLIST_DIR = os.environ.get("PLAYLIST_DIR", os.path.join(MUSIC_DIR, "_playlist
 NAVIDROME_URL = os.environ.get("NAVIDROME_URL", "http://navidrome:4533")
 MALOJA_DB_PATH = os.environ.get("MALOJA_DB_PATH", "/maloja/malojadb.sqlite")
 PROC_PATH = os.environ.get("PROCFS_PATH", "/proc")
-DASHBOARD_SECRET = os.environ.get("DASHBOARD_SECRET", secrets.token_hex(32))
+
+
+def resolve_dashboard_secret() -> str:
+    """Resolve non-empty session signing secret, falling back to an ephemeral CSPRNG key if unset or blank."""
+    raw = (os.environ.get("DASHBOARD_SECRET") or "").strip()
+    if raw:
+        return raw
+    if "PYTEST_CURRENT_TEST" not in os.environ and "pytest" not in sys.modules:
+        logger.warning("[SECURITY] DASHBOARD_SECRET is empty or unset; using ephemeral per-process secret.")
+    return secrets.token_hex(32)
+
+
+DASHBOARD_SECRET = resolve_dashboard_secret()
 
 MANAGED = [
     "nextcloud", "mariadb", "redis", "nginx-proxy", "pihole",
