@@ -1803,6 +1803,83 @@ def test_ssrf_advanced_bypasses_and_ytdlp_option_separator(test_env):
     assert cmd[-1] == "https://example.com/song.mp3"
 
 
+def test_auth_me_revocation_xff_spoof_url_safety_and_security_headers_on_403(test_env):
+    """Verify /api/auth/me checks token_version, right-to-left XFF blocks spoofed left prefixes, Navidrome URL blocks javascript:, and Zero Trust 403 includes security headers."""
+    from starlette.requests import Request
+
+    client, _ = test_env
+
+    # 1. /api/auth/me must return authenticated=False for invalidated session cookie after logout
+    login_res = client.post("/login", data={"username": "admin", "password": "newsecret123"})
+    if login_res.status_code != 303:
+        login_res = client.post("/login", data={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 303
+    saved_cookie = client.cookies.get("session")
+    assert client.get("/api/auth/me").json()["authenticated"] is True
+    client.get("/logout")
+
+    replay = TestClient(app_module.app, follow_redirects=False)
+    replay.cookies.set("session", saved_cookie)
+    assert replay.get("/api/auth/me").json() == {"authenticated": False, "username": None}
+    replay.close()
+
+    # 2. X-Forwarded-For left-spoofing through local proxy returns rightmost external IP
+    scope_spoof_xff = {
+        "type": "http",
+        "client": ("172.18.0.5", 44444),
+        "headers": [(b"x-forwarded-for", b"127.0.0.1, 198.51.100.77")],
+    }
+    assert app_module.get_client_ip(Request(scope_spoof_xff)) == "198.51.100.77"
+
+    # 3. resolve_navidrome_url rejects javascript: protocol and untrusted proxy headers
+    scope_js_proto = {
+        "type": "http",
+        "path": "/api/music/status",
+        "scheme": "http",
+        "client": ("127.0.0.1", 12345),
+        "headers": [(b"x-forwarded-host", b"homelab.local"), (b"x-forwarded-proto", b"javascript")],
+    }
+    resolved = app_module.resolve_navidrome_url(Request(scope_js_proto))
+    assert resolved.startswith("http://")
+
+    # 4. Banned IPs are blocked on /register and /svc/{service}
+    exp = "2099-01-01 00:00:00"
+    db = app_module.get_db()
+    db.execute("INSERT OR REPLACE INTO ip_bans (ip, reason, expires_at) VALUES ('198.51.100.200', 'test ban', ?)", (exp,))
+    db.commit()
+    db.close()
+    try:
+        r_reg_ban = client.post("/register", json={"username": "evil", "email": "evil@example.com"}, headers={"X-Forwarded-For": "198.51.100.200"})
+        assert r_reg_ban.status_code == 403
+        r_svc_ban = client.get("/svc/navidrome/rest/ping", headers={"X-Forwarded-For": "198.51.100.200"})
+        assert r_svc_ban.status_code == 403
+    finally:
+        db = app_module.get_db()
+        db.execute("DELETE FROM ip_bans WHERE ip='198.51.100.200'")
+        db.commit()
+        db.close()
+
+    # 5. Security headers must also appear on Zero Trust 403 responses
+    db = app_module.get_db()
+    db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cloudflare_zero_trust_enabled', 'true')")
+    db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('allowed_zero_trust_emails', 'allowed@example.com')")
+    db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('zero_trust_bypass_local', 'true')")
+    db.commit()
+    db.close()
+    try:
+        r_403 = client.get("/login", headers={"X-Forwarded-For": "203.0.113.99"})
+        assert r_403.status_code == 403
+        assert r_403.headers.get("x-frame-options") == "DENY"
+        assert r_403.headers.get("x-content-type-options") == "nosniff"
+    finally:
+        db = app_module.get_db()
+        db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('cloudflare_zero_trust_enabled', 'false')")
+        db.commit()
+        db.close()
+        client.post("/login", data={"username": "admin", "password": "newsecret123"})
+
+
+
 
 
 

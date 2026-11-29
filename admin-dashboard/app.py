@@ -104,16 +104,6 @@ app.add_middleware(
     https_only=(os.environ.get("FORCE_HTTPS", "false").lower() == "true")
 )
 
-@app.middleware("http")
-async def security_headers_middleware(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Content-Security-Policy"] = "frame-ancestors 'self';"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    return response
-
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DIST_DIR = os.path.join(STATIC_DIR, "dist")
 DIST_ASSETS_DIR = os.path.join(DIST_DIR, "assets")
@@ -378,9 +368,9 @@ def verify_and_migrate_password(input_password: str, stored_hash: str) -> tuple:
     if stored_hash.startswith(("scrypt:", "pbkdf2:")):
         return check_password_hash(stored_hash, input_password), stored_hash, False
     
-    # Check legacy SHA-256
+    # Check legacy SHA-256 in constant time
     legacy = hashlib.sha256(input_password.encode()).hexdigest()
-    if legacy == stored_hash:
+    if secrets.compare_digest(legacy, stored_hash):
         new_hash = generate_password_hash(input_password, method="scrypt")
         return True, new_hash, True
     
@@ -476,12 +466,22 @@ def get_client_ip(request: Request) -> str:
                 pass
         forwarded = request.headers.get("X-Forwarded-For")
         if forwarded:
-            candidate = forwarded.split(",")[0].strip()
-            try:
-                ipaddress.ip_address(candidate)
-                return candidate
-            except ValueError:
-                pass
+            valid_hops = []
+            for raw_hop in forwarded.split(","):
+                hop = raw_hop.strip()
+                if not hop:
+                    continue
+                try:
+                    ipaddress.ip_address(hop)
+                    valid_hops.append(hop)
+                except ValueError:
+                    pass
+            # Walk right-to-left so client-spoofed left entries cannot bypass proxy IP checks
+            for hop in reversed(valid_hops):
+                if not is_local_or_private_ip(hop):
+                    return hop
+            if valid_hops:
+                return valid_hops[0]
     return direct_host
 
 def get_zero_trust_config() -> dict:
@@ -615,6 +615,16 @@ class CloudflareZeroTrustMiddleware(BaseHTTPMiddleware):
 app.add_middleware(CloudflareZeroTrustMiddleware)
 
 @app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'self';"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    return response
+
+@app.middleware("http")
 async def _track_server_activity_middleware(request: Request, call_next):
     is_bg = request.headers.get("x-background-poll") == "1"
     path = request.url.path or ""
@@ -623,6 +633,9 @@ async def _track_server_activity_middleware(request: Request, call_next):
         ops_resources.touch_server_request()
     return await call_next(request)
 
+SAFE_HOST_RE = re.compile(r"^(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])$")
+
+
 def resolve_navidrome_url(request: Request = None) -> str:
     """
     Dynamically resolve external Navidrome URL based on request headers/hostname,
@@ -630,12 +643,16 @@ def resolve_navidrome_url(request: Request = None) -> str:
     """
     nav_port = os.environ.get("NAVIDROME_PORT", "4533").strip()
     public_url_env = os.environ.get("NAVIDROME_PUBLIC_URL", "").strip()
+    fallback_url = public_url_env or os.environ.get("NAVIDROME_URL", f"http://localhost:{nav_port}")
 
     if not request:
-        return public_url_env or os.environ.get("NAVIDROME_URL", f"http://localhost:{nav_port}")
+        return fallback_url
 
-    # Inspect x-forwarded-host, host header, or request hostname
-    forwarded_host = request.headers.get("x-forwarded-host", "").strip()
+    direct_host = request.client.host if request.client else "127.0.0.1"
+    trust_proxy = is_local_or_private_ip(direct_host)
+
+    # Inspect x-forwarded-host only from trusted private/local reverse proxies
+    forwarded_host = request.headers.get("x-forwarded-host", "").strip() if trust_proxy else ""
     host_hdr = forwarded_host or request.headers.get("host", "").strip()
 
     # If host header is explicitly empty or missing, fallback to public_url_env if present
@@ -644,16 +661,25 @@ def resolve_navidrome_url(request: Request = None) -> str:
             return public_url_env
         host_hdr = (request.url.hostname or "").strip()
         if not host_hdr:
-            return public_url_env or os.environ.get("NAVIDROME_URL", f"http://localhost:{nav_port}")
+            return fallback_url
 
-    proto = request.headers.get("x-forwarded-proto", "").strip() or request.url.scheme or "http"
+    raw_proto = (request.headers.get("x-forwarded-proto", "").strip().lower() if trust_proxy else "") or (request.url.scheme or "http").lower()
+    proto = raw_proto if raw_proto in ("http", "https") else "http"
 
-    # Separate host and port
-    if ":" in host_hdr:
+    # Separate host and port safely (reject authority/path injection characters)
+    if host_hdr.startswith("[") and "]" in host_hdr:
+        end_br = host_hdr.index("]")
+        hostname = host_hdr[: end_br + 1]
+        rest = host_hdr[end_br + 1 :]
+        port = rest[1:] if rest.startswith(":") else ""
+    elif ":" in host_hdr:
         hostname, _, port = host_hdr.partition(":")
     else:
         hostname = host_hdr
         port = str(request.url.port or "") if request.url.port else ""
+
+    if not SAFE_HOST_RE.match(hostname) or (port and not port.isdigit()):
+        return fallback_url
 
     # Port mapping: If dashboard is accessed on port 5001, 2081, or any non-standard web port
     if port and port not in ("80", "443"):
@@ -679,12 +705,9 @@ def resolve_navidrome_url(request: Request = None) -> str:
 
     return f"{proto}://{hostname}:{nav_port}"
 
-def login_required(request: Request):
+def _validate_admin_session(request: Request) -> Optional[str]:
     if not request.session.get("admin_logged_in"):
-        raise HTTPException(
-            status_code=status.HTTP_303_SEE_OTHER,
-            headers={"Location": "/login"}
-        )
+        return None
     u = request.session.get("admin_username", "admin")
     sess_ver = request.session.get("token_version", 1)
     db = get_db()
@@ -692,6 +715,13 @@ def login_required(request: Request):
     db.close()
     if not row or (row["token_version"] or 1) != sess_ver:
         request.session.clear()
+        return None
+    return u
+
+
+def login_required(request: Request):
+    u = _validate_admin_session(request)
+    if not u:
         raise HTTPException(
             status_code=status.HTTP_303_SEE_OTHER,
             headers={"Location": "/login"}
@@ -1547,14 +1577,15 @@ def _notify_download_worker():
 # ── ROUTES: Web UI Pages (Ultra-Lightweight Preact SPA) ───────────────────────
 @app.get("/", response_class=RedirectResponse)
 async def index(request: Request):
-    if request.session.get("admin_logged_in"):
+    if _validate_admin_session(request):
         return RedirectResponse(url="/dashboard", status_code=303)
     return RedirectResponse(url="/login", status_code=303)
 
 @app.get("/api/auth/me")
 async def auth_me(request: Request):
-    if request.session.get("admin_logged_in"):
-        return {"authenticated": True, "username": request.session.get("admin_username", "admin")}
+    u = _validate_admin_session(request)
+    if u:
+        return {"authenticated": True, "username": u}
     return {"authenticated": False, "username": None}
 
 @app.get("/login", response_class=HTMLResponse)
@@ -1654,10 +1685,19 @@ async def dashboard(request: Request, admin: str = Depends(login_required)):
 async def register_page(request: Request):
     return serve_spa()
 
+REGISTER_USER_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+REGISTER_EMAIL_RE = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+
+
 @app.post("/register")
 async def register_submit(request: Request):
     ct = (request.headers.get("content-type") or "").lower()
     wants_json = "application/json" in ct or "application/json" in (request.headers.get("accept") or "").lower()
+    ip = get_client_ip(request)
+    if is_ip_banned(ip):
+        if wants_json:
+            return JSONResponse({"ok": False, "error": "Your IP is temporarily banned."}, status_code=403)
+        return serve_spa(status_code=403)
     if "application/json" in ct:
         try:
             payload = await request.json()
@@ -1673,12 +1713,21 @@ async def register_submit(request: Request):
     if not u or not e:
         if wants_json:
             return JSONResponse({"ok": False, "error": "All fields required."}, status_code=400)
-        return serve_spa()
+        return serve_spa(status_code=400)
+    if not REGISTER_USER_RE.match(u) or len(e) > 120 or not REGISTER_EMAIL_RE.match(e):
+        if wants_json:
+            return JSONResponse({"ok": False, "error": "Invalid username or email format."}, status_code=400)
+        return serve_spa(status_code=400)
     db = get_db()
     try:
+        pending_row = db.execute("SELECT COUNT(*) as c FROM users WHERE status='pending'").fetchone()
+        if pending_row and int(pending_row["c"]) >= 100:
+            if wants_json:
+                return JSONResponse({"ok": False, "error": "Registration queue is full. Contact admin."}, status_code=429)
+            return serve_spa(status_code=429)
         db.execute("INSERT INTO users (username, email) VALUES (?,?)", (u, e))
         db.commit()
-        log_action("public", "New signup", "users", target=u, detail=f"Email: {e}", ip=get_client_ip(request))
+        log_action("public", "New signup", "users", target=u, detail=f"Email: {e}", ip=ip)
         if wants_json:
             return JSONResponse({"ok": True})
         return serve_spa()
@@ -3893,6 +3942,8 @@ SERVICE_HTTP_TARGETS = {
 @app.api_route("/svc/{service}/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
 async def wake_http_proxy(service: str, request: Request, path: str = ""):
     import httpx
+    if is_ip_banned(get_client_ip(request)):
+        return JSONResponse({"error": "Your IP is temporarily banned."}, status_code=403)
     svc = (service or "").strip().lower()
     if svc not in SERVICE_HTTP_TARGETS:
         return JSONResponse({"error": f"Unsupported wake-proxy service '{svc}'"}, status_code=404)
@@ -3923,7 +3974,8 @@ async def wake_http_proxy(service: str, request: Request, path: str = ""):
         if not ok:
             return JSONResponse({"error": msg}, status_code=503)
 
-    clean_path = f"/{path.lstrip('/')}" if path else "/"
+    safe_path = re.sub(r"[\r\n\x00]", "", path or "")
+    clean_path = f"/{safe_path.lstrip('/')}" if safe_path else "/"
     qs = request.url.query
     upstream_url = f"http://{target_host}:{target_port}{clean_path}" + (f"?{qs}" if qs else "")
     skip_req_headers = {"host", "content-length", "connection", "transfer-encoding"}
