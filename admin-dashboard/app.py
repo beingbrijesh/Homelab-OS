@@ -128,15 +128,38 @@ def serve_spa(status_code: int = 200) -> HTMLResponse:
     )
 
 # ── Database Layer ────────────────────────────────────────────────────────────
+_wal_initialized_paths = set()
+_wal_init_lock = threading.Lock()
+_token_version_cache: Dict[tuple, Optional[int]] = {}
+_token_cache_lock = threading.Lock()
+
+
+def _invalidate_token_cache(username: Optional[str] = None, db_path: Optional[str] = None) -> None:
+    target_db = db_path or DB_PATH
+    with _token_cache_lock:
+        if username is None:
+            for k in [key for key in _token_version_cache if key[0] == target_db]:
+                _token_version_cache.pop(k, None)
+        else:
+            _token_version_cache.pop((target_db, username), None)
+
+
 def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if DB_PATH not in _wal_initialized_paths:
+        with _wal_init_lock:
+            if DB_PATH not in _wal_initialized_paths:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _wal_initialized_paths.add(DB_PATH)
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    with _wal_init_lock:
+        _wal_initialized_paths.discard(DB_PATH)
+    _invalidate_token_cache()
     db = get_db()
     db.executescript("""
         CREATE TABLE IF NOT EXISTS settings (
@@ -628,7 +651,7 @@ async def security_headers_middleware(request: Request, call_next):
 async def _track_server_activity_middleware(request: Request, call_next):
     is_bg = request.headers.get("x-background-poll") == "1"
     path = request.url.path or ""
-    if not is_bg and not path.startswith("/static/") and path != "/health":
+    if not is_bg and not path.startswith(("/static/", "/assets/")) and path != "/health":
         touch_activity()
         ops_resources.touch_server_request()
     return await call_next(request)
@@ -710,10 +733,17 @@ def _validate_admin_session(request: Request) -> Optional[str]:
         return None
     u = request.session.get("admin_username", "admin")
     sess_ver = request.session.get("token_version", 1)
-    db = get_db()
-    row = db.execute("SELECT token_version FROM admins WHERE username=?", (u,)).fetchone()
-    db.close()
-    if not row or (row["token_version"] or 1) != sess_ver:
+    cache_key = (DB_PATH, u)
+    with _token_cache_lock:
+        cached_ver = _token_version_cache.get(cache_key)
+    if cached_ver is None:
+        db = get_db()
+        row = db.execute("SELECT token_version FROM admins WHERE username=?", (u,)).fetchone()
+        db.close()
+        cached_ver = (row["token_version"] or 1) if row else -1
+        with _token_cache_lock:
+            _token_version_cache[cache_key] = cached_ver
+    if cached_ver <= 0 or cached_ver != sess_ver:
         request.session.clear()
         return None
     return u
@@ -753,6 +783,8 @@ def fail_count(ip: str, mins: int = 15) -> int:
 # ── Non-Blocking Container Telemetry Cache (2-Core Celeron Tuning) ─────────────
 _container_cache = []
 _container_lock = threading.Lock()
+_container_net_stats_cache: Dict[str, tuple] = {}
+_container_net_stats_ts: float = 0.0
 _last_activity_ts = time.time()
 
 def touch_activity():
@@ -760,10 +792,11 @@ def touch_activity():
     _last_activity_ts = time.time()
 
 def _refresh_container_stats():
-    global _container_cache
+    global _container_cache, _container_net_stats_cache, _container_net_stats_ts
     if not docker_client:
         return
     results = []
+    net_map: Dict[str, tuple] = {}
     try:
         for c in docker_client.containers.list(all=True):
             cpu_pct = 0.0
@@ -771,12 +804,18 @@ def _refresh_container_stats():
             if c.status == "running":
                 try:
                     raw = c.stats(stream=False)
-                    cd = raw["cpu_stats"]["cpu_usage"]["total_usage"] - raw["precpu_stats"]["cpu_usage"]["total_usage"]
-                    sd = raw["cpu_stats"]["system_cpu_usage"] - raw["precpu_stats"]["system_cpu_usage"]
-                    ncpu = raw["cpu_stats"].get("online_cpus", 1)
-                    if sd > 0:
+                    cpu_stats = raw.get("cpu_stats", {}) or {}
+                    pre_stats = raw.get("precpu_stats", {}) or {}
+                    cd = (cpu_stats.get("cpu_usage", {}) or {}).get("total_usage", 0) - (pre_stats.get("cpu_usage", {}) or {}).get("total_usage", 0)
+                    sd = cpu_stats.get("system_cpu_usage", 0) - pre_stats.get("system_cpu_usage", 0)
+                    ncpu = cpu_stats.get("online_cpus", 1)
+                    if sd > 0 and cd >= 0:
                         cpu_pct = round((cd / sd) * ncpu * 100, 1)
-                    mem_mb = round(raw["memory_stats"].get("usage", 0) / 1e6, 1)
+                    mem_mb = round((raw.get("memory_stats", {}) or {}).get("usage", 0) / 1e6, 1)
+                    nets = raw.get("networks", {}) or {}
+                    rx_c = sum(v.get("rx_bytes", 0) for v in nets.values())
+                    tx_c = sum(v.get("tx_bytes", 0) for v in nets.values())
+                    net_map[c.name] = (rx_c, tx_c)
                 except Exception:
                     pass
             results.append({
@@ -792,6 +831,8 @@ def _refresh_container_stats():
     results.sort(key=lambda x: (x["name"] not in MANAGED, x["name"]))
     with _container_lock:
         _container_cache = results
+        _container_net_stats_cache = net_map
+        _container_net_stats_ts = time.time()
 
 def start_container_collector():
     def loop():
@@ -855,7 +896,7 @@ def format_bytes(bytes_val, is_rate: bool = False, rate: bool = False) -> str:
 
     return f"{s}/s" if use_rate else s
 
-def _collect_net():
+def _collect_net(use_cached_container_stats: bool = False):
     now_ts = datetime.utcnow().isoformat()
     db = None
     try:
@@ -892,26 +933,37 @@ def _collect_net():
                     (now_ts, iface, rx, tx, rate_in, rate_out)
                 )
 
-        # Container stats
+        # Container stats (reuse fresh cache in background loop to avoid duplicate Docker IPC calls)
         if docker_client:
             try:
-                for c in docker_client.containers.list():
-                    try:
-                        s = c.stats(stream=False)
-                        nets = s.get("networks", {})
-                        rx2 = sum(v.get("rx_bytes", 0) for v in nets.values())
-                        tx2 = sum(v.get("tx_bytes", 0) for v in nets.values())
-                        tot2 = rx2 + tx2
-                        prev_tot = _cnet_prev.get(c.name)
-                        if prev_tot is not None and (tot2 - prev_tot) > 512:
-                            ops_resources.touch_container_request(c.name)
-                        _cnet_prev[c.name] = tot2
-                        db.execute(
-                            "INSERT INTO container_net (ts,container,bytes_in,bytes_out) VALUES (?,?,?,?)",
-                            (now_ts, c.name, rx2, tx2)
-                        )
-                    except Exception:
-                        pass
+                cached_map = None
+                if use_cached_container_stats:
+                    with _container_lock:
+                        if _container_net_stats_cache and (time.time() - _container_net_stats_ts) < 25.0:
+                            cached_map = dict(_container_net_stats_cache)
+                stats_items = []
+                if cached_map is not None:
+                    stats_items = list(cached_map.items())
+                else:
+                    for c in docker_client.containers.list():
+                        try:
+                            s = c.stats(stream=False)
+                            nets = s.get("networks", {})
+                            rx2 = sum(v.get("rx_bytes", 0) for v in nets.values())
+                            tx2 = sum(v.get("tx_bytes", 0) for v in nets.values())
+                            stats_items.append((c.name, (rx2, tx2)))
+                        except Exception:
+                            pass
+                for cname, (rx2, tx2) in stats_items:
+                    tot2 = rx2 + tx2
+                    prev_tot = _cnet_prev.get(cname)
+                    if prev_tot is not None and (tot2 - prev_tot) > 512:
+                        ops_resources.touch_container_request(cname)
+                    _cnet_prev[cname] = tot2
+                    db.execute(
+                        "INSERT INTO container_net (ts,container,bytes_in,bytes_out) VALUES (?,?,?,?)",
+                        (now_ts, cname, rx2, tx2)
+                    )
             except Exception:
                 pass
 
@@ -966,7 +1018,7 @@ def _collect_net():
 def start_net_collector():
     def loop():
         while True:
-            _collect_net()
+            _collect_net(use_cached_container_stats=True)
             time.sleep(30)
     threading.Thread(target=loop, daemon=True).start()
 
@@ -1635,6 +1687,8 @@ async def login_submit(request: Request):
             request.session["admin_logged_in"] = True
             request.session["admin_username"] = u
             request.session["token_version"] = token_ver
+            with _token_cache_lock:
+                _token_version_cache[(DB_PATH, u)] = token_ver
             log_action(u, "Admin login", "auth", detail=f"IP {ip}", ip=ip)
             if wants_json:
                 return JSONResponse({"ok": True, "username": u})
@@ -1673,6 +1727,7 @@ async def logout(request: Request):
             db.close()
         except Exception:
             pass
+        _invalidate_token_cache(u)
     log_action(u, "Admin logout", "auth")
     request.session.clear()
     return RedirectResponse(url="/login", status_code=303)
@@ -3468,7 +3523,12 @@ async def api_change_password(request: Request, admin: str = Depends(login_requi
     upd_admin = db.execute("SELECT token_version FROM admins WHERE username=?", (admin,)).fetchone()
     db.close()
     if upd_admin:
-        request.session["token_version"] = upd_admin["token_version"]
+        new_ver = upd_admin["token_version"]
+        request.session["token_version"] = new_ver
+        with _token_cache_lock:
+            _token_version_cache[(DB_PATH, admin)] = new_ver
+    else:
+        _invalidate_token_cache(admin)
     log_action(admin, "Password changed", "auth", ip=get_client_ip(request))
     return {"ok": True}
 
@@ -4152,12 +4212,13 @@ async def api_sleep_host(request: Request, admin: str = Depends(login_required))
 
 # ── Lightweight 60s Background Ops Supervisor (Scheduler + Auto-Sleep + RAM) ─
 _last_auto_reclaim_ts = 0.0
+_last_security_prune_ts = 0.0
 _ops_supervisor_started = False
 _ops_supervisor_lock = threading.Lock()
 
 def run_ops_supervisor_tick():
     """Single lightweight 60s check: RAM auto-reclaim, scheduled updates, and Two-Tier Auto-Sleep."""
-    global _last_auto_reclaim_ts
+    global _last_auto_reclaim_ts, _last_security_prune_ts
     db = None
     try:
         db = get_db()
@@ -4197,6 +4258,14 @@ def run_ops_supervisor_tick():
                     ops_resources.compact_memory(docker_client=docker_client)
             if res.get("woken"):
                 log_action("system", "Auto Eco-Wake", "system", detail=f"{res['reason']}: {', '.join(res['woken'])}")
+
+        # 4. Hourly security table pruning (keeps dashboard.db minimal on low-spec disks)
+        now_prune = time.time()
+        if (now_prune - _last_security_prune_ts) >= 3600:
+            _last_security_prune_ts = now_prune
+            db.execute("DELETE FROM ip_bans WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now')")
+            db.execute("DELETE FROM login_attempts WHERE attempted_at < datetime('now', '-30 days')")
+            db.commit()
     except Exception:
         pass
     finally:

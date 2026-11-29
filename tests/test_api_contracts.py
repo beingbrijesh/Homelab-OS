@@ -1931,6 +1931,67 @@ def test_m3u_path_containment_redis_env_auth_and_env_generation_security(test_en
         assert ((ws / ".env").stat().st_mode & 0o777) == 0o600
 
 
+def test_zero_extra_overhead_token_cache_and_container_stats_dedup(test_env, monkeypatch):
+    """Verify session validation uses in-memory token cache (0 extra SQLite lookups) and net collector reuses fresh container stats."""
+    from unittest.mock import MagicMock
+    from starlette.requests import Request
+
+    client, _ = test_env
+    login_res = client.post("/login", data={"username": "admin", "password": "newsecret123"})
+    if login_res.status_code != 303:
+        login_res = client.post("/login", data={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 303
+
+    # Warm token cache via first authenticated request, then assert _validate_admin_session opens 0 SQLite connections
+    assert client.get("/api/auth/me").json()["authenticated"] is True
+    calls = {"get_db": 0}
+    orig_get_db = app_module.get_db
+
+    def counting_get_db():
+        calls["get_db"] += 1
+        return orig_get_db()
+
+    with app_module._token_cache_lock:
+        cached_ver = app_module._token_version_cache[(app_module.DB_PATH, "admin")]
+
+    mock_scope = {
+        "type": "http",
+        "path": "/api/system",
+        "headers": [],
+        "session": {"admin_logged_in": True, "admin_username": "admin", "token_version": cached_ver},
+    }
+    monkeypatch.setattr(app_module, "get_db", counting_get_db)
+    for _ in range(5):
+        assert app_module._validate_admin_session(Request(mock_scope)) == "admin"
+    assert calls["get_db"] == 0
+
+    # Background net collector reuses container stats cached by _refresh_container_stats within 25s
+    mock_c = MagicMock()
+    mock_c.name = "navidrome"
+    mock_c.status = "running"
+    mock_c.image = MagicMock(tags=["deluan/navidrome:latest"], short_id="nav")
+    mock_c.stats.return_value = {
+        "cpu_stats": {"cpu_usage": {"total_usage": 200}, "system_cpu_usage": 1000, "online_cpus": 2},
+        "precpu_stats": {"cpu_usage": {"total_usage": 100}},
+        "memory_stats": {"usage": 50_000_000},
+        "networks": {"eth0": {"rx_bytes": 12345, "tx_bytes": 6789}},
+    }
+    mock_docker = MagicMock()
+    mock_docker.containers.list.return_value = [mock_c]
+
+    orig_docker = app_module.docker_client
+    app_module.docker_client = mock_docker
+    try:
+        app_module._refresh_container_stats()
+        assert mock_c.stats.call_count == 1
+        app_module._collect_net(use_cached_container_stats=True)
+        # No second c.stats call made!
+        assert mock_c.stats.call_count == 1
+    finally:
+        app_module.docker_client = orig_docker
+
+
+
 
 
 

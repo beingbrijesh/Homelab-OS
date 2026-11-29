@@ -208,8 +208,8 @@ if command -v pipx >/dev/null 2>&1; then
 else
     mkdir -p "$(dirname "${HOMELAB_CLI_VENV}")" "${HOME}/.local/bin"
     python3 -m venv "${HOMELAB_CLI_VENV}"
-    "${HOMELAB_CLI_VENV}/bin/pip" install --upgrade pip >/dev/null
-    "${HOMELAB_CLI_VENV}/bin/pip" install --upgrade "${HOMELAB_PKG}"
+    "${HOMELAB_CLI_VENV}/bin/pip" install --no-cache-dir --upgrade pip >/dev/null
+    "${HOMELAB_CLI_VENV}/bin/pip" install --no-cache-dir --upgrade "${HOMELAB_PKG}"
     ln -sf "${HOMELAB_CLI_VENV}/bin/homelab" "${HOME}/.local/bin/homelab"
     HOMELAB_BIN="${HOME}/.local/bin/homelab"
 fi
