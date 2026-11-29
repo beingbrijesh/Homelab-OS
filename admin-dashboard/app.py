@@ -1669,6 +1669,8 @@ async def api_containers(admin: str = Depends(login_required)):
 
 @app.post("/api/container/{name}/{action}")
 async def api_container_action(name: str, action: str, request: Request, admin: str = Depends(login_required)):
+    if name not in MANAGED:
+        return JSONResponse({"error": f"Unauthorized container '{name}'"}, status_code=400)
     if action not in ("start", "stop", "restart"):
         return JSONResponse({"error": "Invalid action"}, status_code=400)
     if not docker_client:
@@ -1688,6 +1690,9 @@ async def api_container_action(name: str, action: str, request: Request, admin: 
 
 @app.get("/api/container/{name}/logs")
 async def api_container_logs(name: str, lines: int = 100, admin: str = Depends(login_required)):
+    if name not in MANAGED:
+        return JSONResponse({"error": f"Unauthorized container '{name}'"}, status_code=400)
+    lines = max(1, min(int(lines or 100), 2000))
     if not docker_client:
         return JSONResponse({"error": "Docker unavailable"}, status_code=503)
     try:

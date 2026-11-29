@@ -157,6 +157,15 @@ def test_authenticated_dashboard_and_apis(test_env):
     assert c_res.status_code == 200
     assert isinstance(c_res.json(), list)
 
+    # Unauthorized container control and log inspection must be blocked (IDOR hardening)
+    bad_c_action = client.post("/api/container/malicious-host-container/restart")
+    assert bad_c_action.status_code == 400
+    assert "Unauthorized container" in bad_c_action.json()["error"]
+
+    bad_c_logs = client.get("/api/container/malicious-host-container/logs")
+    assert bad_c_logs.status_code == 400
+    assert "Unauthorized container" in bad_c_logs.json()["error"]
+
     # 3. Users API Contract (CRUD)
     u_res = client.get("/api/users")
     assert u_res.status_code == 200
