@@ -1682,6 +1682,16 @@ def test_get_client_ip_anti_spoofing(test_env):
     assert app_module.get_client_ip(req_trusted) == "203.0.113.195"
 
 
+def test_security_headers(test_env):
+    """Verify that responses include anti-clickjacking and defensive security headers."""
+    client, _ = test_env
+    res = client.get("/login")
+    assert res.headers.get("x-frame-options") == "DENY"
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+    assert "frame-ancestors 'self'" in res.headers.get("content-security-policy", "")
+
+
 
 
 

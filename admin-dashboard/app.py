@@ -90,6 +90,16 @@ app.add_middleware(
     https_only=(os.environ.get("FORCE_HTTPS", "false").lower() == "true")
 )
 
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'self';"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    return response
+
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DIST_DIR = os.path.join(STATIC_DIR, "dist")
 DIST_ASSETS_DIR = os.path.join(DIST_DIR, "assets")
