@@ -1135,26 +1135,55 @@ PLATFORM_MAP = {
     "bandcamp.com": "bandcamp",
 }
 
+SSRF_BLOCKED_HOSTS = {
+    "localhost", "0.0.0.0", "docker-host", "host.docker.internal",
+    "mariadb", "redis", "pihole", "nextcloud", "navidrome", "maloja",
+    "samba", "nginx-proxy", "admin-dashboard", "metadata",
+    "metadata.google.internal", "kubernetes", "kubernetes.default",
+}
+SSRF_BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".localdomain", ".lan", ".home.arpa")
+
+
+def _is_blocked_ip_obj(raw_ip) -> bool:
+    ip = getattr(raw_ip, "ipv4_mapped", None) or raw_ip
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
 def is_ssrf_blocked_url(url: str) -> bool:
     try:
+        if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+            return True
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme.lower() not in ("http", "https"):
             return True
-        host = (parsed.hostname or "").strip().lower()
-        if not host or host in ("localhost", "0.0.0.0", "docker-host", "host.docker.internal", "mariadb", "redis", "pihole"):
+        if parsed.username or parsed.password or "@" in parsed.netloc or "\\" in parsed.netloc:
+            return True
+        host = (parsed.hostname or "").split("%", 1)[0].strip().lower().rstrip(".")
+        if not host or host in SSRF_BLOCKED_HOSTS or host.endswith(SSRF_BLOCKED_SUFFIXES):
             return True
         try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            if _is_blocked_ip_obj(ipaddress.ip_address(host)):
                 return True
         except ValueError:
-            pass
+            try:
+                packed_v4 = socket.inet_aton(host)
+                if _is_blocked_ip_obj(ipaddress.IPv4Address(packed_v4)):
+                    return True
+            except OSError:
+                pass
         try:
             infos = socket.getaddrinfo(host, None)
             for info in infos:
-                ip_str = info[4][0]
-                ip = ipaddress.ip_address(ip_str)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                ip_str = str(info[4][0]).split("%", 1)[0]
+                if _is_blocked_ip_obj(ipaddress.ip_address(ip_str)):
                     return True
         except (socket.gaierror, socket.herror, OSError):
             pass
@@ -1297,11 +1326,12 @@ def build_ytdlp_command(
         "--newline",
         "--progress",
         "--no-mtime",
+        "--no-exec",
         "--output", out_tpl,
     ])
     if not is_playlist:
         cmd.append("--no-playlist")
-    cmd.append(url)
+    cmd.extend(["--", url])
     return cmd
 
 def _trigger_navidrome_scan() -> bool:
@@ -1367,12 +1397,16 @@ def _run_download(
     except Exception as e:
         upd(status="failed", current_track=f"Directory error: {str(e)[:100]}")
         return
+    if url.startswith(("http://", "https://")) and is_ssrf_blocked_url(url):
+        upd(status="failed", current_track="Blocked internal or private URL")
+        return
+
     is_pl = is_playlist_url(url)
 
     if is_pl:
         try:
             flat = subprocess.run(
-                ["yt-dlp", "--flat-playlist", "--print", "%(id)s", url],
+                ["yt-dlp", "--no-exec", "--flat-playlist", "--print", "%(id)s", "--", url],
                 capture_output=True, text=True, timeout=60
             )
             total = len([l for l in flat.stdout.strip().splitlines() if l.strip()])

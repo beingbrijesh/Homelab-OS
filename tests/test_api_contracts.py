@@ -1777,6 +1777,33 @@ def test_sleep_and_wake_container_idor_blocked(test_env):
         assert "Unauthorized" in r_wake_tgt.json()["error"]
 
 
+def test_ssrf_advanced_bypasses_and_ytdlp_option_separator(test_env):
+    """Verify encoded IPs, IPv4-mapped IPv6, Tailscale CGNAT, internal Compose hosts, and yt-dlp '--' protection."""
+    for blocked in (
+        "http://2130706433/secret",
+        "http://0x7f000001/secret",
+        "http://0177.0.0.1/secret",
+        "http://[::ffff:127.0.0.1]/secret",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::]/",
+        "http://100.64.0.1:5001/api/system",
+        "http://localhost./api/system",
+        "http://nextcloud/status.php",
+        "http://navidrome:4533/",
+        "http://metadata.google.internal/",
+        "https://user@127.0.0.1/evil",
+    ):
+        assert app_module.is_ssrf_blocked_url(blocked) is True, f"Expected SSRF block for {blocked}"
+
+    assert app_module.is_ssrf_blocked_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") is False
+
+    cmd = app_module.build_ytdlp_command("https://example.com/song.mp3", "/tmp/music")
+    assert "--no-exec" in cmd
+    assert cmd[-2] == "--"
+    assert cmd[-1] == "https://example.com/song.mp3"
+
+
+
 
 
 
