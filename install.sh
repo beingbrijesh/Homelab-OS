@@ -491,13 +491,17 @@ build_trusted_domains() {
     printf '%s' "${items[*]}"
 }
 
+sanitize_env_val() {
+    printf '%s' "$1" | tr -d '\r\n\0"'
+}
+
 configure_environment() {
     log_info "Configuring environment and credentials..."
 
     if [ -f .env ]; then
         if [ "${FORCE_ENV}" -eq 1 ]; then
             local bak_file=".env.bak.$(date +%s)"
-            cp .env "${bak_file}"
+            (umask 077 && cp .env "${bak_file}")
             chmod 600 "${bak_file}"
             log_info "Backed up existing .env to ${bak_file} (--force)"
         elif [ "${NON_INTERACTIVE}" -eq 1 ]; then
@@ -524,7 +528,7 @@ configure_environment() {
                 return 0
             fi
             local bak_file=".env.bak.$(date +%s)"
-            cp .env "${bak_file}"
+            (umask 077 && cp .env "${bak_file}")
             chmod 600 "${bak_file}"
             log_info "Backed up old .env to ${bak_file}"
         fi
@@ -598,16 +602,26 @@ configure_environment() {
 
     if [ -n "${OPT_ZT_EMAILS}" ]; then
         CF_ZT_ENABLED="true"
-        ZERO_TRUST_EMAILS="${OPT_ZT_EMAILS}"
+        ZERO_TRUST_EMAILS="$(sanitize_env_val "${OPT_ZT_EMAILS}")"
     else
         CF_ZT_ENABLED="false"
         ZERO_TRUST_EMAILS=""
     fi
 
-    local trusted_domains
-    trusted_domains="$(build_trusted_domains)"
+    DOMAIN="$(sanitize_env_val "${DOMAIN}")"
+    ADMIN_USER="$(sanitize_env_val "${ADMIN_USER}")"
+    ADMIN_PW="$(sanitize_env_val "${ADMIN_PW}")"
+    SMB_USER="$(sanitize_env_val "${SMB_USER}")"
+    STORAGE_BASE="$(sanitize_env_val "${STORAGE_BASE}")"
+    NET_IFACE="$(sanitize_env_val "${NET_IFACE}")"
+    DETECTED_TZ="$(sanitize_env_val "${DETECTED_TZ}")"
 
-    cat > .env << EOF
+    local trusted_domains
+    trusted_domains="$(sanitize_env_val "$(build_trusted_domains)")"
+
+    (
+        umask 077
+        cat > .env << EOF
 # ==============================================================================
 # Homelab OS (HL-OS) Configuration — Generated on $(date -u)
 # ==============================================================================
@@ -666,6 +680,7 @@ CLOUDFLARE_ZERO_TRUST_ENABLED=${CF_ZT_ENABLED}
 ALLOWED_ZERO_TRUST_EMAILS="${ZERO_TRUST_EMAILS}"
 ZERO_TRUST_BYPASS_LOCAL=true
 EOF
+    )
 
     chmod 600 .env
     GENERATED_NEW_ENV=1

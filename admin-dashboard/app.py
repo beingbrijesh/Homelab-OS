@@ -2856,26 +2856,36 @@ async def api_recommendations(username: str, admin: str = Depends(login_required
         "smart_mixes": data.get("smart_mixes", data.get("suggestions", [])),
     }
 
+def _clean_m3u_field(val: Any) -> str:
+    return re.sub(r"[\r\n\x00]+", " ", str(val or "")).strip()
+
+
 def _resolve_m3u_track_entry(track: dict, music_dir: str, playlist_dir: str) -> str:
     """Resolves a track dict to a safe relative audio path in MUSIC_DIR if available."""
-    raw_path = str(track.get("track_path") or "").strip()
-    title = str(track.get("title") or track.get("track_title") or "").strip()
-    artist = str(track.get("artist") or "").strip()
+    raw_path = _clean_m3u_field(track.get("track_path"))
+    title = _clean_m3u_field(track.get("title") or track.get("track_title"))
+    artist = _clean_m3u_field(track.get("artist"))
+    music_abs = os.path.abspath(music_dir)
 
     if raw_path and not raw_path.startswith("maloja:"):
-        cand = raw_path if os.path.isabs(raw_path) else os.path.join(music_dir, raw_path)
-        if os.path.isfile(cand):
+        cand = os.path.abspath(raw_path if os.path.isabs(raw_path) else os.path.join(music_abs, raw_path))
+        try:
+            in_music_dir = os.path.commonpath([music_abs, cand]) == music_abs
+        except ValueError:
+            in_music_dir = False
+        if in_music_dir and os.path.isfile(cand):
             try:
                 return os.path.relpath(cand, playlist_dir)
             except Exception:
                 return cand
+        raw_path = ""
 
     # Best-effort scan of MUSIC_DIR filenames matching title/artist
-    if os.path.isdir(music_dir) and (title or artist):
+    if os.path.isdir(music_abs) and (title or artist):
         AUDIO_EXTS = (".mp3", ".flac", ".opus", ".m4a", ".wav", ".ogg", ".aac")
         t_low = title.lower()
         a_low = artist.lower()
-        for root, dirs, files in os.walk(music_dir):
+        for root, dirs, files in os.walk(music_abs):
             dirs[:] = [d for d in dirs if not d.startswith(("_", "."))]
             for fn in files:
                 if not fn.lower().endswith(AUDIO_EXTS):
@@ -2892,7 +2902,7 @@ def _resolve_m3u_track_entry(track: dict, music_dir: str, playlist_dir: str) -> 
 @app.post("/api/music/playlists/export-m3u")
 async def api_export_m3u_playlist(request: Request, admin: str = Depends(login_required)):
     d = await request.json() or {}
-    raw_name = str(d.get("name") or "Smart Mix").strip()
+    raw_name = _clean_m3u_field(d.get("name") or "Smart Mix") or "Smart Mix"
     safe_name = re.sub(r"[^a-zA-Z0-9._ -]+", "_", raw_name).strip(" .") or "Smart_Mix"
     safe_name = safe_name.replace("..", "_")[:80]
     tracks = d.get("tracks") or []
@@ -2909,10 +2919,10 @@ async def api_export_m3u_playlist(request: Request, admin: str = Depends(login_r
     for tr in tracks:
         if not isinstance(tr, dict):
             continue
-        title = str(tr.get("title") or tr.get("track_title") or "Unknown").strip()
-        artist = str(tr.get("artist") or "Unknown").strip()
-        entry = _resolve_m3u_track_entry(tr, MUSIC_DIR, pl_dir)
-        if entry:
+        title = _clean_m3u_field(tr.get("title") or tr.get("track_title") or "Unknown") or "Unknown"
+        artist = _clean_m3u_field(tr.get("artist") or "Unknown") or "Unknown"
+        entry = _clean_m3u_field(_resolve_m3u_track_entry(tr, MUSIC_DIR, pl_dir))
+        if entry and not entry.startswith("#"):
             lines.append(f"#EXTINF:-1,{artist} - {title}")
             lines.append(entry)
             count += 1

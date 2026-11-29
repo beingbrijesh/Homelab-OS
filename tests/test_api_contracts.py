@@ -1879,6 +1879,59 @@ def test_auth_me_revocation_xff_spoof_url_safety_and_security_headers_on_403(tes
         client.post("/login", data={"username": "admin", "password": "newsecret123"})
 
 
+def test_m3u_path_containment_redis_env_auth_and_env_generation_security(test_env, tmp_path, monkeypatch):
+    """Verify M3U rejects paths outside MUSIC_DIR and strips CRLF, Redis purge avoids CLI -a password, and .env strips newlines with 0600 mode."""
+    from unittest.mock import MagicMock
+    from homelab_os.sysinfo import HostProfile
+    from homelab_os.workspace import generate_env_config
+    import ops_resources
+
+    # 1. M3U containment + CRLF sanitization
+    music_dir = tmp_path / "music"
+    pl_dir = music_dir / "_playlists"
+    music_dir.mkdir(parents=True)
+    pl_dir.mkdir(parents=True)
+    outside_secret = tmp_path / "secret.db"
+    outside_secret.write_text("sensitive")
+    entry = app_module._resolve_m3u_track_entry(
+        {"track_path": str(outside_secret), "title": "Safe\r\n#EXTINF:0,Injected", "artist": "Artist"},
+        str(music_dir),
+        str(pl_dir),
+    )
+    assert "secret.db" not in entry
+    assert "\n" not in entry and "\r" not in entry
+
+    # 2. Redis compact uses REDISCLI_AUTH env instead of CLI -a arg
+    mock_redis = MagicMock(status="running")
+    mock_docker = MagicMock()
+    mock_docker.containers.get.return_value = mock_redis
+    monkeypatch.setenv("REDIS_PASSWORD", "supersecret123")
+    ops_resources.compact_memory(docker_client=mock_docker)
+    mock_redis.exec_run.assert_called_once_with(
+        ["redis-cli", "MEMORY", "PURGE"],
+        environment={"REDISCLI_AUTH": "supersecret123"},
+    )
+
+    # 3. generate_env_config strips newlines and enforces 0600 on POSIX
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    profile = HostProfile("Linux", "x86_64", 2, 4096, "eth0", "192.168.1.10", "", "UTC")
+    generate_env_config(
+        ws,
+        profile,
+        domain="evil.local\nINJECTED_VAR=1",
+        admin_user="admin\r\nBAD=2",
+        zero_trust_emails='a@b.com"\nBAD=3',
+    )
+    env_text = (ws / ".env").read_text(encoding="utf-8")
+    assert "\nINJECTED_VAR=1" not in env_text
+    assert "\nBAD=2" not in env_text
+    assert "\nBAD=3" not in env_text
+    if os.name != "nt":
+        assert ((ws / ".env").stat().st_mode & 0o777) == 0o600
+
+
+
 
 
 

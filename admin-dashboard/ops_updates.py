@@ -707,8 +707,22 @@ def run_backup_snapshot(
     snap_root = os.path.join(bmount, "snapshots")
     snap_dir = os.path.join(snap_root, ts)
     os.makedirs(snap_dir, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(snap_dir, 0o700)
+        except OSError:
+            pass
     if lpath:
         os.makedirs(os.path.dirname(lpath), exist_ok=True)
+
+    def _write_private_bytes(dst: str, payload: bytes) -> None:
+        if os.name != "nt":
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+        else:
+            with open(dst, "wb") as fh:
+                fh.write(payload)
 
     lines: List[str] = []
 
@@ -737,8 +751,7 @@ def run_backup_snapshot(
                 res = mdb.exec_run(dump_cmd)
                 if getattr(res, "exit_code", 1) == 0 and res.output:
                     out_bytes = res.output if isinstance(res.output, (bytes, bytearray)) else str(res.output).encode("utf-8", errors="replace")
-                    with open(os.path.join(snap_dir, "nextcloud_db.sql"), "wb") as f:
-                        f.write(out_bytes)
+                    _write_private_bytes(os.path.join(snap_dir, "nextcloud_db.sql"), out_bytes)
                     _log("  ✓ Nextcloud database dumped")
                 else:
                     warnings += 1
@@ -761,8 +774,7 @@ def run_backup_snapshot(
                 cfg_res = nc.exec_run("cat /var/www/html/config/config.php", user="www-data")
                 if getattr(cfg_res, "exit_code", 1) == 0 and cfg_res.output:
                     cfg_b = cfg_res.output if isinstance(cfg_res.output, (bytes, bytearray)) else str(cfg_res.output).encode("utf-8", errors="replace")
-                    with open(os.path.join(snap_dir, "nextcloud_config.php"), "wb") as f:
-                        f.write(cfg_b)
+                    _write_private_bytes(os.path.join(snap_dir, "nextcloud_config.php"), cfg_b)
                     _log("  ✓ Nextcloud config.php")
                 app_res = nc.exec_run(f"{OCC_PHP_PREFIX} app:list", user="www-data")
                 if getattr(app_res, "exit_code", 1) == 0 and app_res.output:
@@ -778,7 +790,10 @@ def run_backup_snapshot(
         try:
             maloja_dir = os.path.join(snap_dir, "maloja")
             os.makedirs(maloja_dir, exist_ok=True)
-            shutil.copyfile(mpath, os.path.join(maloja_dir, "malojadb.sqlite"))
+            dst_mal = os.path.join(maloja_dir, "malojadb.sqlite")
+            shutil.copyfile(mpath, dst_mal)
+            if os.name != "nt":
+                os.chmod(dst_mal, 0o600)
             _log("  ✓ Maloja scrobbler database")
         except Exception as e:
             _log(f"  ⚠ Maloja DB copy skipped: {str(e)[:120]}")
@@ -796,6 +811,8 @@ def run_backup_snapshot(
             finally:
                 dst_conn.close()
                 src_conn.close()
+            if os.name != "nt":
+                os.chmod(dst_db, 0o600)
             _log("  ✓ Dashboard SQLite database")
         except Exception as e:
             warnings += 1

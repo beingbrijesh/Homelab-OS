@@ -493,8 +493,8 @@ def compact_memory(docker_client=None) -> Dict[str, Any]:
             r = docker_client.containers.get("redis")
             if getattr(r, "status", "") == "running":
                 pw = os.environ.get("REDIS_PASSWORD", "").strip()
-                cmd = f"redis-cli -a {pw} MEMORY PURGE" if pw else "redis-cli MEMORY PURGE"
-                r.exec_run(cmd)
+                exec_kw = {"environment": {"REDISCLI_AUTH": pw}} if pw else {}
+                r.exec_run(["redis-cli", "MEMORY", "PURGE"], **exec_kw)
                 actions.append("redis MEMORY PURGE")
         except Exception:
             pass
