@@ -321,7 +321,10 @@ def init_db():
     # Seed initial admin with secure scrypt hash if empty
     if not db.execute("SELECT id FROM admins LIMIT 1").fetchone():
         default_user = os.environ.get("ADMIN_DEFAULT_USER", "").strip() or "admin"
-        default_pw = os.environ.get("ADMIN_DEFAULT_PASSWORD", "").strip() or "admin123"
+        default_pw = os.environ.get("ADMIN_DEFAULT_PASSWORD", "").strip()
+        if not default_pw:
+            default_pw = secrets.token_urlsafe(18)
+            print(f"[SECURITY] Generated initial random admin password for '{default_user}': {default_pw}", file=sys.stderr)
         db.execute(
             "INSERT INTO admins (username, password_hash) VALUES (?, ?)",
             (default_user, generate_password_hash(default_pw, method="scrypt"))
