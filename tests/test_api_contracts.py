@@ -1654,6 +1654,34 @@ def test_system_events_dedup_and_resolve_endpoints(test_env):
     assert "/api/system-events/resolve-all" in bundle
 
 
+def test_get_client_ip_anti_spoofing(test_env):
+    """Verify that proxy headers (CF-Connecting-IP, X-Forwarded-For) are ignored from untrusted public peers."""
+    from starlette.requests import Request
+
+    # Untrusted external client connection attempting header spoofing
+    scope_untrusted = {
+        "type": "http",
+        "client": ("198.51.100.25", 54321),
+        "headers": [
+            (b"cf-connecting-ip", b"127.0.0.1"),
+            (b"x-forwarded-for", b"192.168.1.50"),
+        ]
+    }
+    req_untrusted = Request(scope_untrusted)
+    assert app_module.get_client_ip(req_untrusted) == "198.51.100.25"
+
+    # Trusted local proxy connection correctly forwards verified client IP
+    scope_trusted = {
+        "type": "http",
+        "client": ("127.0.0.1", 54321),
+        "headers": [
+            (b"cf-connecting-ip", b"203.0.113.195"),
+        ]
+    }
+    req_trusted = Request(scope_trusted)
+    assert app_module.get_client_ip(req_trusted) == "203.0.113.195"
+
+
 
 
 

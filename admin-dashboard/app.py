@@ -427,14 +427,25 @@ def is_local_or_private_ip(ip_str: str) -> bool:
 
 # ── Authentication & Security Guard ───────────────────────────────────────────
 def get_client_ip(request: Request) -> str:
-    cf_connecting = request.headers.get("CF-Connecting-IP")
-    if cf_connecting:
-        return cf_connecting.strip()
     direct_host = request.client.host if request.client else "127.0.0.1"
-    forwarded = request.headers.get("X-Forwarded-For")
-    # Only trust X-Forwarded-For if request comes from local/private reverse proxy
-    if forwarded and is_local_or_private_ip(direct_host):
-        return forwarded.split(",")[0].strip()
+    # Only trust proxy headers (CF-Connecting-IP, X-Forwarded-For) if connecting peer is a trusted local/private reverse proxy
+    if is_local_or_private_ip(direct_host):
+        cf_connecting = request.headers.get("CF-Connecting-IP")
+        if cf_connecting:
+            candidate = cf_connecting.strip()
+            try:
+                ipaddress.ip_address(candidate)
+                return candidate
+            except ValueError:
+                pass
+        forwarded = request.headers.get("X-Forwarded-For")
+        if forwarded:
+            candidate = forwarded.split(",")[0].strip()
+            try:
+                ipaddress.ip_address(candidate)
+                return candidate
+            except ValueError:
+                pass
     return direct_host
 
 def get_zero_trust_config() -> dict:
@@ -495,6 +506,9 @@ class CloudflareZeroTrustMiddleware(BaseHTTPMiddleware):
         if not cfg["enabled"]:
             return await call_next(request)
 
+        direct_host = request.client.host if request.client else "127.0.0.1"
+        is_direct_private = is_local_or_private_ip(direct_host)
+
         # Detect Cloudflare presence headers
         is_cf = any(
             h in request.headers
@@ -502,6 +516,22 @@ class CloudflareZeroTrustMiddleware(BaseHTTPMiddleware):
         )
 
         if is_cf:
+            # Reject spoofed Cloudflare headers on direct public connections
+            if not is_direct_private:
+                log_action(
+                    actor="anonymous",
+                    action="Zero Trust Blocked",
+                    category="security",
+                    detail=f"Direct public connection with spoofed CF headers from IP: {direct_host}",
+                    status="blocked",
+                    severity="warning",
+                    ip=direct_host
+                )
+                return JSONResponse(
+                    {"detail": "Forbidden: Direct public access not allowed"},
+                    status_code=403
+                )
+
             cf_email = request.headers.get("cf-access-authenticated-user-email", "").strip().lower()
             if cf_email and cf_email in cfg["allowed_emails"]:
                 request.state.cf_email = cf_email
